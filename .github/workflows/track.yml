@@ -11,6 +11,11 @@ on:
         required: false
         default: 'false'
         type: boolean
+      mock_fares:
+        description: 'Use mock fares (skip external flight APIs to test alerts and commits)'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: write
@@ -44,11 +49,15 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          MOCK_FARES: ${{ github.event.inputs.mock_fares }}
           PYTHONUNBUFFERED: '1'
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            ARGS="--no-alerts"
+            ARGS="$ARGS --no-alerts"
+          fi
+          if [ "${{ github.event.inputs.mock_fares }}" = "true" ]; then
+            ARGS="$ARGS --mock-fares"
           fi
           python tracker.py $ARGS
 
@@ -62,5 +71,9 @@ jobs:
           fi
           git add data/prices.json
           DATE_IST=$(TZ="Asia/Kolkata" date +"%Y-%m-%d %H:%M IST")
-          git commit -m "Update flight prices (${DATE_IST})"
+          COMMIT_MSG="Update flight prices (${DATE_IST})"
+          if [ "${{ github.event.inputs.mock_fares }}" = "true" ]; then
+            COMMIT_MSG="Test update with mock fares (${DATE_IST})"
+          fi
+          git commit -m "$COMMIT_MSG"
           git push

@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import tempfile
 import time
@@ -51,7 +52,18 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# Prevent httpx from logging full request URLs containing api_key or bot tokens.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("flight-price-tracker")
+
+
+class SerpApiAuthError(RuntimeError):
+    """Raised when SerpApi rejects the configured API key (401/403 or invalid format)."""
+
+
+class ProviderParseError(RuntimeError):
+    """Raised when a scraping provider returns an unexpected or changed response shape."""
 
 
 @dataclass
@@ -153,6 +165,87 @@ def get_travel_dates(route: dict[str, Any], config: dict[str, Any], today_ist: d
 # ---------------------------------------------------------------------------
 
 
+_SERPAPI_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PLACEHOLDER_MARKERS = ("your_", "placeholder", "example", "changeme", "insert_", "replace_", "api_key_here")
+
+
+def is_truthy_env(value: str | None) -> bool:
+    """Return True for common truthy environment variable strings."""
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_mock_fares_enabled(cli_flag: bool = False) -> bool:
+    """Check whether mock-fare test mode is enabled via CLI flag or MOCK_FARES env var."""
+    return cli_flag or is_truthy_env(os.environ.get("MOCK_FARES"))
+
+
+def validate_serpapi_key(raw_key: str | None) -> tuple[str | None, str | None]:
+    """Validate SERPAPI_API_KEY without ever returning or logging the secret value.
+
+    Returns:
+        (cleaned_key, None) when valid and ready to use.
+        (None, None) when unset or empty (free fallback providers may still be tried).
+        (None, reason) when present but malformed/invalid (caller should fail fast).
+    """
+    if raw_key is None:
+        return None, None
+    key = raw_key.strip()
+    if not key:
+        return None, None
+
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in {"'", '"'}:
+        return None, "SERPAPI_API_KEY is wrapped in quotes; store the raw key without quotes."
+    if any(ch.isspace() for ch in key):
+        return None, "SERPAPI_API_KEY contains unexpected internal whitespace or newlines."
+    lowered = key.lower()
+    if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+        return None, "SERPAPI_API_KEY appears to be a placeholder value."
+    if len(key) < 16:
+        return None, f"SERPAPI_API_KEY looks too short ({len(key)} characters after trimming whitespace)."
+    if not _SERPAPI_KEY_RE.match(key):
+        return None, "SERPAPI_API_KEY contains invalid characters (expected letters, digits, '_' or '-')."
+    return key, None
+
+
+def _sanitize_error_message(message: str, secret: str | None = None) -> str:
+    """Strip any api_key query param value or literal secret from error text."""
+    cleaned = re.sub(r"([?&]api_key=)[^&\s'\"<>]+", r"\1***", str(message))
+    if secret:
+        cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
+def build_mock_fare(
+    route: dict[str, Any],
+    travel_date: str,
+    config: dict[str, Any],
+) -> FareResult:
+    """Generate a deterministic mock fare for testing alerts and commits offline.
+
+    Routes with even index (e.g., IMF-DEL, IMF-JAI) are priced slightly below target
+    so Telegram alert flows can be exercised cleanly.
+    """
+    route_id = route["id"]
+    origin = route["origin"]
+    destination = route["destination"]
+    target = int(route["target_price_inr"])
+    is_deal = route_id in {"IMF-DEL", "IMF-JAI"}
+    price_inr = max(1000, target - 350) if is_deal else target + 420
+
+    return FareResult(
+        price_inr=price_inr,
+        travel_date=travel_date,
+        airline="IndiGo (Mock)",
+        flight_number="6E 0000",
+        stops=0 if "DEL" in route_id else 1,
+        duration_minutes=190 if "DEL" in route_id else 390,
+        departure_time="10:15",
+        arrival_time="13:25" if "DEL" in route_id else "16:45",
+        booking_url=build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
+        provider="mock",
+    )
+
+
 def fetch_with_serpapi(
     origin: str,
     destination: str,
@@ -177,44 +270,85 @@ def fetch_with_serpapi(
         "sort_by": "2",  # price
         "api_key": api_key,
     }
-    resp = httpx.get("https://serpapi.com/search.json", params=params, timeout=25)
-    resp.raise_for_status()
-    payload = resp.json()
-    if payload.get("error"):
-        raise RuntimeError(f"SerpApi error: {payload['error']}")
+    try:
+        resp = httpx.get("https://serpapi.com/search.json", params=params, timeout=25)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"SerpApi request failed: {_sanitize_error_message(str(exc), api_key)}") from None
 
-    candidates = (payload.get("best_flights") or []) + (payload.get("other_flights") or [])
-    priced = [c for c in candidates if isinstance(c.get("price"), (int, float))]
+    if resp.status_code in (401, 403):
+        raise SerpApiAuthError(
+            f"SerpApi returned HTTP {resp.status_code} ({resp.reason_phrase or 'Unauthorized'}). "
+            "Check that the SERPAPI_API_KEY secret is valid, active, and has no extra whitespace or quotes."
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"SerpApi returned HTTP {resp.status_code} ({resp.reason_phrase or 'Error'}).")
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise ProviderParseError(f"SerpApi returned invalid JSON: {exc}") from None
+
+    if not isinstance(payload, dict):
+        raise ProviderParseError(f"SerpApi returned unexpected payload type: {type(payload).__name__}")
+
+    err = payload.get("error")
+    if err:
+        err_text = _sanitize_error_message(str(err), api_key)
+        if any(tok in err_text.lower() for tok in ("invalid api key", "unauthorized", "forbidden", "api_key")):
+            raise SerpApiAuthError(f"SerpApi rejected API key: {err_text}")
+        raise RuntimeError(f"SerpApi error: {err_text}")
+
+    best_flights = payload.get("best_flights")
+    other_flights = payload.get("other_flights")
+    candidates: list[Any] = []
+    if isinstance(best_flights, list):
+        candidates.extend(best_flights)
+    if isinstance(other_flights, list):
+        candidates.extend(other_flights)
+
+    priced = [
+        c for c in candidates
+        if isinstance(c, dict) and isinstance(c.get("price"), (int, float))
+    ]
     if not priced:
         return None
 
     cheapest = min(priced, key=lambda c: c["price"])
-    legs = cheapest.get("flights") or []
+    raw_legs = cheapest.get("flights")
+    legs = [leg for leg in raw_legs if isinstance(leg, dict)] if isinstance(raw_legs, list) else []
     first_leg = legs[0] if legs else {}
     last_leg = legs[-1] if legs else {}
 
-    dep_time = (first_leg.get("departure_airport") or {}).get("time")
-    arr_time = (last_leg.get("arrival_airport") or {}).get("time")
-    if dep_time and " " in dep_time:
+    dep_airport = first_leg.get("departure_airport")
+    arr_airport = last_leg.get("arrival_airport")
+    dep_time = dep_airport.get("time") if isinstance(dep_airport, dict) else None
+    arr_time = arr_airport.get("time") if isinstance(arr_airport, dict) else None
+    if isinstance(dep_time, str) and " " in dep_time:
         dep_time = dep_time.split(" ")[-1]
-    if arr_time and " " in arr_time:
+    if isinstance(arr_time, str) and " " in arr_time:
         arr_time = arr_time.split(" ")[-1]
 
-    airlines = list(dict.fromkeys(leg.get("airline", "") for leg in legs if leg.get("airline")))
-    flight_nums = [leg.get("flight_number", "") for leg in legs if leg.get("flight_number")]
+    airlines = list(dict.fromkeys(str(leg.get("airline", "")) for leg in legs if leg.get("airline")))
+    flight_nums = [str(leg.get("flight_number", "")) for leg in legs if leg.get("flight_number")]
     stops = max(0, len(legs) - 1) if legs else None
 
-    metadata_url = (payload.get("search_metadata") or {}).get("google_flights_url")
+    search_meta = payload.get("search_metadata")
+    metadata_url = search_meta.get("google_flights_url") if isinstance(search_meta, dict) else None
+    duration = cheapest.get("total_duration")
     return FareResult(
         price_inr=int(round(cheapest["price"])),
         travel_date=travel_date,
         airline=", ".join(airlines) or "Unknown Airline",
         flight_number=flight_nums[0] if flight_nums else "",
         stops=stops,
-        duration_minutes=cheapest.get("total_duration"),
-        departure_time=dep_time,
-        arrival_time=arr_time,
-        booking_url=metadata_url or build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
+        duration_minutes=int(duration) if isinstance(duration, (int, float)) else None,
+        departure_time=dep_time if isinstance(dep_time, str) else None,
+        arrival_time=arr_time if isinstance(arr_time, str) else None,
+        booking_url=(
+            metadata_url
+            if isinstance(metadata_url, str) and metadata_url
+            else build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR"))
+        ),
         provider="serpapi",
     )
 
@@ -226,81 +360,102 @@ def fetch_with_fli(
     config: dict[str, Any],
 ) -> FareResult | None:
     """Fetch the lowest one-way fare using the `flights` (Fli) Google Flights library."""
-    from fli.models import (
-        Airport,
-        FlightSearchFilters,
-        FlightSegment,
-        MaxStops,
-        PassengerInfo,
-        SeatType,
-        SortBy,
-    )
-    from fli.search import SearchFlights
+    try:
+        from fli.models import (
+            Airport,
+            FlightSearchFilters,
+            FlightSegment,
+            MaxStops,
+            PassengerInfo,
+            SeatType,
+            SortBy,
+        )
+        from fli.search import SearchFlights
+    except Exception as exc:
+        raise ProviderParseError(f"fli import failed: {type(exc).__name__}: {exc}") from None
 
-    dep_airport = getattr(Airport, origin.upper())
-    arr_airport = getattr(Airport, destination.upper())
+    dep_airport = getattr(Airport, origin.upper(), None)
+    arr_airport = getattr(Airport, destination.upper(), None)
+    if dep_airport is None or arr_airport is None:
+        raise ProviderParseError(f"fli does not recognize airport code(s): {origin}, {destination}")
+
     seat_type = getattr(SeatType, config.get("seat_class", "ECONOMY").upper(), SeatType.ECONOMY)
     max_stops = getattr(MaxStops, config.get("max_stops", "ANY").upper(), MaxStops.ANY)
 
-    filters = FlightSearchFilters(
-        passenger_info=PassengerInfo(adults=int(config.get("passengers", 1))),
-        flight_segments=[
-            FlightSegment(
-                departure_airport=[[dep_airport, 0]],
-                arrival_airport=[[arr_airport, 0]],
-                travel_date=travel_date,
-            )
-        ],
-        seat_type=seat_type,
-        stops=max_stops,
-        sort_by=SortBy.CHEAPEST,
-    )
+    try:
+        filters = FlightSearchFilters(
+            passenger_info=PassengerInfo(adults=int(config.get("passengers", 1))),
+            flight_segments=[
+                FlightSegment(
+                    departure_airport=[[dep_airport, 0]],
+                    arrival_airport=[[arr_airport, 0]],
+                    travel_date=travel_date,
+                )
+            ],
+            seat_type=seat_type,
+            stops=max_stops,
+            sort_by=SortBy.CHEAPEST,
+        )
 
-    results = SearchFlights().search(
-        filters,
-        currency=config.get("currency", "INR"),
-        language=config.get("language", "en-IN"),
-        country=config.get("country", "IN"),
-    )
+        results = SearchFlights().search(
+            filters,
+            currency=config.get("currency", "INR"),
+            language=config.get("language", "en-IN"),
+            country=config.get("country", "IN"),
+        )
+    except Exception as exc:
+        raise ProviderParseError(f"fli search failed ({type(exc).__name__}: {exc})") from None
+
     if not results:
         return None
+    if not isinstance(results, (list, tuple)):
+        raise ProviderParseError(f"fli returned unexpected results type: {type(results).__name__}")
 
     normalized: list[FareResult] = []
     for item in results:
-        flight = item[0] if isinstance(item, tuple) else item
-        price = getattr(flight, "price", None)
-        if price is None:
-            continue
-        legs = getattr(flight, "legs", []) or []
-        first_leg = legs[0] if legs else None
-        last_leg = legs[-1] if legs else None
+        try:
+            flight = item[0] if isinstance(item, (list, tuple)) and item else item
+            price = getattr(flight, "price", None)
+            if not isinstance(price, (int, float)):
+                continue
 
-        airline_names = []
-        for leg in legs:
-            airline = getattr(leg, "airline", None)
-            name = getattr(airline, "name", None) or getattr(airline, "value", None) or str(airline or "")
-            pretty = name.replace("_", " ").title() if name.isupper() else name
-            if pretty and pretty not in airline_names:
-                airline_names.append(pretty)
+            raw_legs = getattr(flight, "legs", None)
+            legs = list(raw_legs) if isinstance(raw_legs, (list, tuple)) else []
+            first_leg = legs[0] if legs else None
+            last_leg = legs[-1] if legs else None
 
-        flight_num = getattr(first_leg, "flight_number", "") if first_leg else ""
-        dep_dt = getattr(first_leg, "departure_datetime", None) if first_leg else None
-        arr_dt = getattr(last_leg, "arrival_datetime", None) if last_leg else None
+            airline_names: list[str] = []
+            for leg in legs:
+                airline = getattr(leg, "airline", None)
+                name = getattr(airline, "name", None) or getattr(airline, "value", None) or str(airline or "")
+                if not isinstance(name, str):
+                    name = str(name)
+                pretty = name.replace("_", " ").title() if name.isupper() else name
+                if pretty and pretty not in airline_names:
+                    airline_names.append(pretty)
 
-        normalized.append(
-            FareResult(
-                price_inr=int(round(price)),
-                travel_date=travel_date,
-                airline=", ".join(airline_names) or "Unknown Airline",
-                flight_number=str(flight_num or ""),
-                stops=getattr(flight, "stops", None),
-                duration_minutes=getattr(flight, "duration", None),
-                departure_time=dep_dt.strftime("%H:%M") if hasattr(dep_dt, "strftime") else None,
-                arrival_time=arr_dt.strftime("%H:%M") if hasattr(arr_dt, "strftime") else None,
-                booking_url=build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
-                provider="fli",
+            flight_num = getattr(first_leg, "flight_number", "") if first_leg else ""
+            dep_dt = getattr(first_leg, "departure_datetime", None) if first_leg else None
+            arr_dt = getattr(last_leg, "arrival_datetime", None) if last_leg else None
+            stops = getattr(flight, "stops", None)
+            duration = getattr(flight, "duration", None)
+
+            normalized.append(
+                FareResult(
+                    price_inr=int(round(price)),
+                    travel_date=travel_date,
+                    airline=", ".join(airline_names) or "Unknown Airline",
+                    flight_number=str(flight_num or ""),
+                    stops=stops if isinstance(stops, int) else None,
+                    duration_minutes=int(duration) if isinstance(duration, (int, float)) else None,
+                    departure_time=dep_dt.strftime("%H:%M") if hasattr(dep_dt, "strftime") else None,
+                    arrival_time=arr_dt.strftime("%H:%M") if hasattr(arr_dt, "strftime") else None,
+                    booking_url=build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
+                    provider="fli",
+                )
             )
-        )
+        except (IndexError, KeyError, TypeError, AttributeError, ValueError):
+            continue
 
     return min(normalized, key=lambda r: r.price_inr) if normalized else None
 
@@ -312,7 +467,10 @@ def fetch_with_fast_flights(
     config: dict[str, Any],
 ) -> FareResult | None:
     """Fallback fetcher using the `fast-flights` library."""
-    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+    try:
+        from fast_flights import FlightQuery, Passengers, create_query, get_flights
+    except Exception as exc:
+        raise ProviderParseError(f"fast-flights import failed: {type(exc).__name__}: {exc}") from None
 
     seat_map = {
         "ECONOMY": "economy",
@@ -320,52 +478,80 @@ def fetch_with_fast_flights(
         "BUSINESS": "business",
         "FIRST": "first",
     }
-    query = create_query(
-        flights=[FlightQuery(date=travel_date, from_airport=origin.upper(), to_airport=destination.upper())],
-        seat=seat_map.get(config.get("seat_class", "ECONOMY").upper(), "economy"),
-        trip="one-way",
-        passengers=Passengers(adults=int(config.get("passengers", 1))),
-        currency=config.get("currency", "INR"),
-        language=config.get("language", "en-IN"),
-    )
-    results = get_flights(query)
+    try:
+        query = create_query(
+            flights=[FlightQuery(date=travel_date, from_airport=origin.upper(), to_airport=destination.upper())],
+            seat=seat_map.get(config.get("seat_class", "ECONOMY").upper(), "economy"),
+            trip="one-way",
+            passengers=Passengers(adults=int(config.get("passengers", 1))),
+            currency=config.get("currency", "INR"),
+            language=config.get("language", "en-IN"),
+        )
+        results = get_flights(query)
+    except Exception as exc:
+        raise ProviderParseError(f"fast-flights search failed ({type(exc).__name__}: {exc})") from None
+
     if not results:
         return None
 
-    candidates = []
-    for flight in results:
-        raw_price = getattr(flight, "price", None)
-        if raw_price is None:
-            continue
-        if isinstance(raw_price, str):
-            digits = "".join(ch for ch in raw_price if ch.isdigit())
-            if not digits:
+    # Handle both list results and container objects exposing a `.flights` attribute.
+    flights_iter = getattr(results, "flights", results)
+    if not isinstance(flights_iter, (list, tuple)):
+        raise ProviderParseError(f"fast-flights returned unexpected results type: {type(results).__name__}")
+
+    candidates: list[FareResult] = []
+    for flight in flights_iter:
+        try:
+            raw_price = getattr(flight, "price", None)
+            if raw_price is None:
                 continue
-            price_val = int(digits)
-        else:
-            price_val = int(round(raw_price))
+            if isinstance(raw_price, str):
+                digits = "".join(ch for ch in raw_price if ch.isdigit())
+                if not digits:
+                    continue
+                price_val = int(digits)
+            elif isinstance(raw_price, (int, float)):
+                price_val = int(round(raw_price))
+            else:
+                continue
 
-        airlines = getattr(flight, "airlines", None) or [getattr(flight, "name", "Unknown Airline")]
-        stops = getattr(flight, "stops", None)
-        if isinstance(stops, str):
-            stops = 0 if "non" in stops.lower() else int("".join(filter(str.isdigit, stops)) or 0)
+            raw_airlines = getattr(flight, "airlines", None)
+            if isinstance(raw_airlines, (list, tuple)):
+                airlines = [str(a) for a in raw_airlines if a]
+            elif isinstance(raw_airlines, str) and raw_airlines:
+                airlines = [raw_airlines]
+            else:
+                fallback_name = getattr(flight, "name", None)
+                airlines = [str(fallback_name)] if fallback_name else []
 
-        candidates.append(
-            FareResult(
-                price_inr=price_val,
-                travel_date=travel_date,
-                airline=", ".join(str(a) for a in airlines if a) or "Unknown Airline",
-                flight_number="",
-                stops=stops if isinstance(stops, int) else None,
-                duration_minutes=getattr(flight, "duration", None)
-                if isinstance(getattr(flight, "duration", None), int)
-                else None,
-                departure_time=getattr(flight, "departure", None),
-                arrival_time=getattr(flight, "arrival", None),
-                booking_url=build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
-                provider="fast-flights",
+            stops = getattr(flight, "stops", None)
+            if isinstance(stops, str):
+                if "non" in stops.lower():
+                    stops = 0
+                else:
+                    stop_digits = "".join(filter(str.isdigit, stops))
+                    stops = int(stop_digits) if stop_digits else None
+
+            duration = getattr(flight, "duration", None)
+            departure = getattr(flight, "departure", None)
+            arrival = getattr(flight, "arrival", None)
+
+            candidates.append(
+                FareResult(
+                    price_inr=price_val,
+                    travel_date=travel_date,
+                    airline=", ".join(airlines) or "Unknown Airline",
+                    flight_number="",
+                    stops=stops if isinstance(stops, int) else None,
+                    duration_minutes=int(duration) if isinstance(duration, (int, float)) else None,
+                    departure_time=departure if isinstance(departure, str) else None,
+                    arrival_time=arrival if isinstance(arrival, str) else None,
+                    booking_url=build_google_flights_url(origin, destination, travel_date, config.get("currency", "INR")),
+                    provider="fast-flights",
+                )
             )
-        )
+        except (IndexError, KeyError, TypeError, AttributeError, ValueError):
+            continue
 
     return min(candidates, key=lambda r: r.price_inr) if candidates else None
 
@@ -375,19 +561,32 @@ def fetch_lowest_fare(
     destination: str,
     travel_date: str,
     config: dict[str, Any],
+    serpapi_key: str | None = None,
 ) -> FareResult:
-    """Query configured providers in priority order and return the lowest fare."""
+    """Query configured providers in priority order and return the lowest fare.
+
+    Raises SerpApiAuthError immediately on 401/403 or invalid key format so callers
+    fail fast instead of retrying an unauthorized key across every route.
+    """
     errors: list[str] = []
 
-    serpapi_key = os.environ.get("SERPAPI_API_KEY", "").strip()
-    if serpapi_key:
+    if serpapi_key is None:
+        key, key_err = validate_serpapi_key(os.environ.get("SERPAPI_API_KEY"))
+        if key_err:
+            raise SerpApiAuthError(key_err)
+    else:
+        key = serpapi_key.strip() or None
+
+    if key:
         try:
-            result = fetch_with_serpapi(origin, destination, travel_date, config, serpapi_key)
+            result = fetch_with_serpapi(origin, destination, travel_date, config, key)
             if result:
                 return result
             errors.append("serpapi: no flights returned")
+        except SerpApiAuthError:
+            raise
         except Exception as exc:
-            errors.append(f"serpapi: {type(exc).__name__}: {exc}")
+            errors.append(f"serpapi: {_sanitize_error_message(f'{type(exc).__name__}: {exc}', key)}")
 
     for name, fn in (("fli", fetch_with_fli), ("fast-flights", fetch_with_fast_flights)):
         try:
@@ -614,6 +813,7 @@ def run_tracker(
     config_path: Path = DEFAULT_CONFIG_PATH,
     data_path: Path = DEFAULT_DATA_PATH,
     send_alerts: bool = True,
+    mock_fares: bool = False,
 ) -> int:
     """Execute one tracking cycle across all enabled routes."""
     config = load_config(config_path)
@@ -629,8 +829,25 @@ def run_tracker(
         log.error("No enabled routes found in %s", config_path)
         return 1
 
+    serpapi_key: str | None = None
+    if mock_fares:
+        log.info("MOCK_FARES mode enabled — skipping external flight API calls and SERPAPI_API_KEY validation.")
+    else:
+        serpapi_key, key_err = validate_serpapi_key(os.environ.get("SERPAPI_API_KEY"))
+        if key_err:
+            log.error("Invalid SERPAPI_API_KEY configuration: %s Aborting before querying routes.", key_err)
+            return 1
+        if serpapi_key:
+            log.info("SERPAPI_API_KEY validated (format OK; value hidden).")
+        else:
+            log.warning(
+                "SERPAPI_API_KEY is not set; falling back to free Google Flights providers (fli, fast-flights). "
+                "Note: Google Flights may block plain HTTP requests from datacenter runners."
+            )
+
     # Clear sample history automatically on the first successful live run
-    existing_is_sample = data.get("metadata", {}).get("source") == "sample"
+    existing_is_sample = data.get("metadata", {}).get("source") in {"sample", "mock"}
+    entry_source = "mock" if mock_fares else "live"
     successes = 0
     failures = 0
 
@@ -646,22 +863,34 @@ def run_tracker(
         route_errors: list[str] = []
 
         for d_idx, travel_date in enumerate(travel_dates):
-            if i > 0 or d_idx > 0:
+            if not mock_fares and (i > 0 or d_idx > 0):
                 time.sleep(delay_sec)
             try:
-                fare = fetch_lowest_fare(origin, destination, travel_date, config)
+                if mock_fares:
+                    fare = build_mock_fare(route, travel_date, config)
+                else:
+                    fare = fetch_lowest_fare(origin, destination, travel_date, config, serpapi_key=serpapi_key)
                 fares.append(fare)
                 log.info("  %s: %s via %s (%s)", travel_date, format_inr(fare.price_inr), fare.airline, fare.provider)
+            except SerpApiAuthError as exc:
+                log.error(
+                    "SerpApi authentication failed on %s (%s): %s Aborting remaining routes.",
+                    route_id,
+                    travel_date,
+                    exc,
+                )
+                return 1
             except Exception as exc:
-                route_errors.append(str(exc))
-                log.warning("  Failed for %s on %s: %s", route_id, travel_date, exc)
+                sanitized = _sanitize_error_message(str(exc), serpapi_key)
+                route_errors.append(sanitized)
+                log.warning("  Failed for %s on %s: %s", route_id, travel_date, sanitized)
 
         if not fares:
             failures += 1
             log.error("Skipping %s — no fares retrieved (%s)", route_id, "; ".join(route_errors))
             continue
 
-        if existing_is_sample and successes == 0:
+        if not mock_fares and existing_is_sample and successes == 0:
             log.info("First live fare collected — clearing previous sample preview data.")
             data["routes"] = {}
             data["metadata"]["source"] = "live"
@@ -687,12 +916,14 @@ def run_tracker(
                 fare=best,
                 target_price_inr=target_price,
             )
+            if mock_fares:
+                msg = f"🧪 <b>[MOCK TEST]</b>\n{msg}"
             try:
                 alert_sent = send_telegram_message(msg)
                 if alert_sent:
                     log.info("  Telegram alert sent for %s (%s < %s)!", route_id, format_inr(best.price_inr), format_inr(target_price))
             except Exception as exc:
-                log.error("  Failed to send Telegram alert for %s: %s", route_id, exc)
+                log.error("  Failed to send Telegram alert for %s: %s", route_id, _sanitize_error_message(str(exc)))
         elif below_target and send_alerts:
             log.info("  %s is below target (%s), but within alert cooldown.", route_id, format_inr(best.price_inr))
 
@@ -711,7 +942,7 @@ def run_tracker(
             "booking_url": best.booking_url,
             "below_target": below_target,
             "alert_sent": alert_sent,
-            "source": "live",
+            "source": entry_source,
             "provider": best.provider,
         }
         record_daily_entry(data, route, entry)
@@ -721,13 +952,13 @@ def run_tracker(
         data["metadata"]["currency"] = config.get("currency", "INR")
         data["metadata"]["timezone"] = config.get("timezone", "Asia/Kolkata")
         data["metadata"]["last_updated"] = now_ist.isoformat()
-        data["metadata"]["source"] = "live"
+        data["metadata"]["source"] = "sample" if mock_fares else "live"
         save_price_data(data, data_path)
-        log.info("Saved %d route update(s) to %s", successes, data_path)
+        log.info("Saved %d route update(s) to %s (source=%s)", successes, data_path, data["metadata"]["source"])
     else:
         log.error(
             "No routes succeeded (%d failed). Existing data file left unchanged. "
-            "Tip: If Google Flights blocks datacenter HTTP requests, set the SERPAPI_API_KEY secret (free tier covers 250 searches/month).",
+            "Tip: Verify SERPAPI_API_KEY (free tier covers 250 searches/month) or run with MOCK_FARES=1 to test alerts/commits.",
             failures,
         )
         return 1
@@ -740,6 +971,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH, help="Path to data/prices.json")
     parser.add_argument("--no-alerts", action="store_true", help="Skip sending Telegram notifications")
+    parser.add_argument(
+        "--mock-fares",
+        action="store_true",
+        help="Use deterministic mock fares instead of calling external flight APIs (also enabled via MOCK_FARES=1)",
+    )
     parser.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message and exit")
     parser.add_argument("--seed-demo", action="store_true", help="Generate sample price history for dashboard preview")
     parser.add_argument("--demo-days", type=int, default=21, help="Number of days to generate with --seed-demo")
@@ -764,7 +1000,12 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Seeded %d days of sample preview data into %s", args.demo_days, args.data)
         return 0
 
-    return run_tracker(config_path=args.config, data_path=args.data, send_alerts=not args.no_alerts)
+    return run_tracker(
+        config_path=args.config,
+        data_path=args.data,
+        send_alerts=not args.no_alerts,
+        mock_fares=is_mock_fares_enabled(args.mock_fares),
+    )
 
 
 if __name__ == "__main__":

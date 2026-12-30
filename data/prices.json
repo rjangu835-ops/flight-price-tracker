@@ -2,7 +2,7 @@
   "metadata": {
     "currency": "INR",
     "timezone": "Asia/Kolkata",
-    "last_updated": "2026-12-30T09:00:00+05:30",
+    "last_updated": "2026-12-30T15:52:42.947503+05:30",
     "source": "sample"
   },
   "routes": {
@@ -353,20 +353,21 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T09:00:00+05:30",
-          "price_inr": 8590,
+          "timestamp": "2026-12-30T15:52:42.947503+05:30",
+          "price_inr": 8150,
           "target_price_inr": 8500,
           "travel_date": "2027-01-20",
-          "airline": "Air India",
-          "flight_number": "AI 890",
+          "airline": "IndiGo (Mock)",
+          "flight_number": "6E 0000",
           "stops": 0,
-          "duration_minutes": 195,
-          "departure_time": "11:45",
-          "arrival_time": "15:00",
+          "duration_minutes": 190,
+          "departure_time": "10:15",
+          "arrival_time": "13:25",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+IMF+to+DEL+on+2027-01-20&curr=INR&gl=IN&hl=en",
-          "below_target": false,
+          "below_target": true,
           "alert_sent": false,
-          "source": "sample"
+          "source": "mock",
+          "provider": "mock"
         }
       ]
     },
@@ -717,20 +718,21 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T09:00:00+05:30",
-          "price_inr": 8306,
+          "timestamp": "2026-12-30T15:52:42.947503+05:30",
+          "price_inr": 8920,
           "target_price_inr": 8500,
           "travel_date": "2027-01-20",
-          "airline": "Air India",
-          "flight_number": "AI 889",
+          "airline": "IndiGo (Mock)",
+          "flight_number": "6E 0000",
           "stops": 0,
-          "duration_minutes": 170,
-          "departure_time": "08:05",
-          "arrival_time": "10:55",
+          "duration_minutes": 190,
+          "departure_time": "10:15",
+          "arrival_time": "13:25",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+DEL+to+IMF+on+2027-01-20&curr=INR&gl=IN&hl=en",
-          "below_target": true,
+          "below_target": false,
           "alert_sent": false,
-          "source": "sample"
+          "source": "mock",
+          "provider": "mock"
         }
       ]
     },
@@ -1081,20 +1083,21 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T09:00:00+05:30",
-          "price_inr": 8400,
+          "timestamp": "2026-12-30T15:52:42.947503+05:30",
+          "price_inr": 8650,
           "target_price_inr": 9000,
           "travel_date": "2027-01-20",
-          "airline": "Air India",
-          "flight_number": "AI 2758",
+          "airline": "IndiGo (Mock)",
+          "flight_number": "6E 0000",
           "stops": 1,
-          "duration_minutes": 415,
-          "departure_time": "11:45",
-          "arrival_time": "18:40",
+          "duration_minutes": 390,
+          "departure_time": "10:15",
+          "arrival_time": "16:45",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+IMF+to+JAI+on+2027-01-20&curr=INR&gl=IN&hl=en",
           "below_target": true,
           "alert_sent": false,
-          "source": "sample"
+          "source": "mock",
+          "provider": "mock"
         }
       ]
     },
@@ -1445,20 +1448,21 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T09:00:00+05:30",
-          "price_inr": 10019,
+          "timestamp": "2026-12-30T15:52:42.947503+05:30",
+          "price_inr": 9920,
           "target_price_inr": 9500,
           "travel_date": "2027-01-20",
-          "airline": "IndiGo",
-          "flight_number": "6E 6388",
+          "airline": "IndiGo (Mock)",
+          "flight_number": "6E 0000",
           "stops": 1,
-          "duration_minutes": 410,
-          "departure_time": "06:15",
-          "arrival_time": "13:05",
+          "duration_minutes": 390,
+          "departure_time": "10:15",
+          "arrival_time": "16:45",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+JAI+to+IMF+on+2027-01-20&curr=INR&gl=IN&hl=en",
           "below_target": false,
           "alert_sent": false,
-          "source": "sample"
+          "source": "mock",
+          "provider": "mock"
         }
       ]
     }

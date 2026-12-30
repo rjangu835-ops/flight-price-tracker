@@ -1,0 +1,55 @@
+{
+  "currency": "INR",
+  "country": "IN",
+  "language": "en-IN",
+  "timezone": "Asia/Kolkata",
+  "passengers": 1,
+  "seat_class": "ECONOMY",
+  "max_stops": "ANY",
+  "default_days_ahead": [21],
+  "request_delay_seconds": 1.5,
+  "alert_cooldown_hours": 12,
+  "alert_when_equal": false,
+  "routes": [
+    {
+      "id": "IMF-DEL",
+      "origin": "IMF",
+      "destination": "DEL",
+      "origin_city": "Imphal",
+      "destination_city": "New Delhi",
+      "target_price_inr": 8500,
+      "travel_date": null,
+      "enabled": true
+    },
+    {
+      "id": "DEL-IMF",
+      "origin": "DEL",
+      "destination": "IMF",
+      "origin_city": "New Delhi",
+      "destination_city": "Imphal",
+      "target_price_inr": 8500,
+      "travel_date": null,
+      "enabled": true
+    },
+    {
+      "id": "IMF-JAI",
+      "origin": "IMF",
+      "destination": "JAI",
+      "origin_city": "Imphal",
+      "destination_city": "Jaipur",
+      "target_price_inr": 9000,
+      "travel_date": null,
+      "enabled": true
+    },
+    {
+      "id": "JAI-IMF",
+      "origin": "JAI",
+      "destination": "IMF",
+      "origin_city": "Jaipur",
+      "destination_city": "Imphal",
+      "target_price_inr": 9500,
+      "travel_date": null,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+name: Daily Flight Price Tracker
+
+on:
+  schedule:
+    # 03:30 UTC = 09:00 AM IST (UTC+05:30) every day
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run without sending Telegram alerts'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flight-price-tracker
+  cancel-in-progress: false
+
+jobs:
+  track-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run flight price tracker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          ARGS=""
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="--no-alerts"
+          fi
+          python tracker.py $ARGS
+
+      - name: Commit and push updated prices
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet data/prices.json; then
+            echo "No changes to data/prices.json."
+            exit 0
+          fi
+          git add data/prices.json
+          DATE_IST=$(TZ="Asia/Kolkata" date +"%Y-%m-%d %H:%M IST")
+          git commit -m "Update flight prices (${DATE_IST})"
+          git push

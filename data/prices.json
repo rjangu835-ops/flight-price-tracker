@@ -2,7 +2,7 @@
   "metadata": {
     "currency": "INR",
     "timezone": "Asia/Kolkata",
-    "last_updated": "2026-12-30T16:07:34.598123+05:30",
+    "last_updated": "2026-12-30T16:15:04.802933+05:30",
     "source": "sample"
   },
   "routes": {
@@ -353,7 +353,7 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T16:07:34.598123+05:30",
+          "timestamp": "2026-12-30T16:15:04.802933+05:30",
           "price_inr": 8150,
           "target_price_inr": 8500,
           "travel_date": "2027-01-20",
@@ -365,7 +365,7 @@
           "arrival_time": "13:25",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+IMF+to+DEL+on+2027-01-20&curr=INR&gl=IN&hl=en",
           "below_target": true,
-          "alert_sent": false,
+          "alert_sent": true,
           "source": "mock",
           "provider": "mock"
         }
@@ -718,7 +718,7 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T16:07:34.598123+05:30",
+          "timestamp": "2026-12-30T16:15:04.802933+05:30",
           "price_inr": 8920,
           "target_price_inr": 8500,
           "travel_date": "2027-01-20",
@@ -1083,7 +1083,7 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T16:07:34.598123+05:30",
+          "timestamp": "2026-12-30T16:15:04.802933+05:30",
           "price_inr": 8650,
           "target_price_inr": 9000,
           "travel_date": "2027-01-20",
@@ -1095,7 +1095,7 @@
           "arrival_time": "16:45",
           "booking_url": "https://www.google.com/travel/flights?q=One+way+flights+from+IMF+to+JAI+on+2027-01-20&curr=INR&gl=IN&hl=en",
           "below_target": true,
-          "alert_sent": false,
+          "alert_sent": true,
           "source": "mock",
           "provider": "mock"
         }
@@ -1448,7 +1448,7 @@
         },
         {
           "date": "2026-12-30",
-          "timestamp": "2026-12-30T16:07:34.598123+05:30",
+          "timestamp": "2026-12-30T16:15:04.802933+05:30",
           "price_inr": 9920,
           "target_price_inr": 9500,
           "travel_date": "2027-01-20",
